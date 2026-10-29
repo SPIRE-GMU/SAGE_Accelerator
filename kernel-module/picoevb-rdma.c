@@ -278,6 +278,7 @@ static int pevb_ioctl_adapter(struct pevb_file *pevb_file, unsigned long arg)
         for (word_index = 0; word_index < 97; word_index++) {
                 // 1. Write 32-bit word to 'x'
                 pevb_writel(pevb, BAR_GPIO, adapter_params.input[word_index], ADAPTER_BASE + ADAPTER_REG_X);
+		pr_info("First write done");
 
                 // 2. Assert C_code_wdata_update_done = 1
                 pevb_writel(pevb, BAR_GPIO, CTRL_WDATA_UPDATE_DONE, ADAPTER_BASE + ADAPTER_REG_CTRL);
