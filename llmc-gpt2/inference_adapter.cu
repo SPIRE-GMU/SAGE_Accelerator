@@ -26,6 +26,18 @@
 #include "llmc/zero.cuh"
 
 #include "llmc/sampler.h"
+
+// --- Inference harness additions -------------------------------------------
+// std::vector: prompt/reference token sequences; unordered_map: GPT-2 vocab
+// lookup for the byte-level encoder; chrono: TTFT / decode throughput timing;
+// cmath: log-sum-exp for the answer-only perplexity.
+#include <string>
+#include <vector>
+#include <unordered_map>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <algorithm>
 // ----------- Layer implementations in CUDA -----------
 // defines: encoder_forward, encoder_backward
 #include "llmc/encoder.cuh"
@@ -230,6 +242,17 @@ typedef struct
     void *adapter_grads_mem;
     void *adapter_acts_mem;
     size_t adapter_param_elems;
+
+    // LoRA state (only used with -m lora). B is (L, C, r), A is (L, r, C);
+    // lora_h is a (B, T, r) scratch reused by every layer.
+    int use_lora;
+    int lora_rank;
+    float lora_alpha;
+    floatX *lora_B;
+    floatX *lora_A;
+    void *lora_mem;
+    floatX *lora_h;
+    void *lora_h_mem;
 } GPT2;
 
 void gpt2_init_common(GPT2 *model)
@@ -267,6 +290,15 @@ void gpt2_init_common(GPT2 *model)
     model->adapter_params_mem = nullptr;
     model->adapter_grads_mem = nullptr;
     model->adapter_acts_mem = nullptr;
+
+    model->use_lora = 0;
+    model->lora_rank = 32;
+    model->lora_alpha = 32.0f;
+    model->lora_B = nullptr;
+    model->lora_A = nullptr;
+    model->lora_mem = nullptr;
+    model->lora_h = nullptr;
+    model->lora_h_mem = nullptr;
 }
 // allocate memory for the parameters and point the individual tensors to the right places
 void *malloc_and_point_parameters(ParameterTensors *params, size_t *param_elements, size_t *param_sizeof)
@@ -476,10 +508,10 @@ void *malloc_and_point_activations(TensorSpec (&tensors)[NUM_ACTIVATION_TENSORS]
 }
 void gpt2_allocate_state(GPT2 *model, int B, int T)
 {
-    printf0("allocating %d MiB for parameter gradients\n", (int)round(model->num_parameters * sizeof(floatX) / (1024 * 1024)));
-    assert(model->grads_memory == nullptr);
-    model->grads_memory = malloc_and_point_parameters(&model->grads, model->param_elements, model->param_sizeof);
-
+    // Inference-only allocation. Training reserved num_parameters*sizeof(floatX)
+    // bytes for parameter gradients plus 2*shard_num_parameters*4 B for AdamW
+    // m/v and the same again for FP32 master weights; the forward pass touches
+    // none of them, so they are omitted entirely.
     // record the current B,T as well
     model->batch_size = B;
     model->seq_len = T;
@@ -488,57 +520,23 @@ void gpt2_allocate_state(GPT2 *model, int B, int T)
     fill_in_activation_sizes(&model->acts, model->acts_specs, B, T, model->config, model->recompute);
     model->acts_memory = malloc_and_point_activations(model->acts_specs);
     // also create memory for caching inputs and targets
+    // (B,T) int token buffer consumed by gpt2_forward. Targets, loss buffers,
+    // workload_indices and bucket_info belong to backward/loss and are skipped.
     cudaCheck(cudaMalloc((void **)&model->inputs, B * T * sizeof(int)));
-    cudaCheck(cudaMalloc((void **)&model->targets, B * T * sizeof(int)));
-    cudaCheck(cudaMalloc(((void **)&model->accumulated_mean_loss), sizeof(float)));
-    cudaCheck(cudaMallocHost((void **)&model->cpu_losses, B * T * sizeof(float)));
 
-    // initialise cpu scratch buffers for encoder backward
-    size_t num_c_groups = CEIL_DIV(model->config.channels, (WARP_SIZE * x128::size));
-    assert((size_t)(model->batch_size * model->seq_len) * num_c_groups < (1ULL << 31ULL)); // todo - maybe an issue for llama3-400B(?)
-    model->workload_indices = (int *)mallocCheck(sizeof(int) * model->batch_size * model->seq_len * num_c_groups);
-    model->bucket_info = (int4 *)mallocCheck(sizeof(int4) * model->batch_size * model->seq_len * num_c_groups);
-
-    // cudaMallocConditionallyManaged can fall back to cudaMallocManaged if not enough memory on device
-    // and returns a status code of 1 if it had to fall back, in that case we want to print warning.
-    int memory_status = 0;
-
-    // we will now init the optimizer states and master weights
-    // this is usually a substantial amount of memory allocation right here.
-    size_t shard_num_parameters = multi_gpu_config.shard_num_parameters; // num parameters we are responsible for
-    printf0("allocating %zu MiB for AdamW optimizer state m\n", (shard_num_parameters * sizeof(float)) >> 20);
-    printf0("allocating %zu MiB for AdamW optimizer state v\n", (shard_num_parameters * sizeof(float)) >> 20);
-    assert(model->m_memory == nullptr);
-    assert(model->v_memory == nullptr);
-    memory_status |= cudaMallocConditionallyManaged((void **)&model->m_memory, shard_num_parameters * sizeof(float));
-    memory_status |= cudaMallocConditionallyManaged((void **)&model->v_memory, shard_num_parameters * sizeof(float));
-
-    if (model->use_master_weights == 1)
-    {
-        assert(model->master_weights == nullptr);
-        printf0("allocating %zu MiB for master copy of params\n", (shard_num_parameters * sizeof(float)) >> 20);
-        memory_status |= cudaMallocConditionallyManaged((void **)&model->master_weights, shard_num_parameters * sizeof(float));
-    }
-
-    // report on mixed memory allocation status (re-using our float reduce function, bit awk ok)
-    int reduced_memory_status = (int)multi_gpu_cpu_float_sum((float)memory_status, &multi_gpu_config);
-    if (reduced_memory_status >= 1)
-    {
-        printf0("WARNING: Fell back to cudaMallocManaged when initializing m,v,master_weights on %d GPUs\n", reduced_memory_status);
-        printf0("         Prevents an OOM, but code may run much slower due to device <-> host memory movement\n");
-    }
-    // report on device memory usage
-    size_t free, total;
-    cudaCheck(cudaMemGetInfo(&free, &total));
-    printf0("device memory usage: %zd MiB / %zd MiB\n", (total - free) / 1024 / 1024, total / 1024 / 1024);
-    // give an estimate of the maximum batch size
+    // Report device memory usage. The activation set is dominated by
+    // acts.output (B*T*max(3C, NH*T, Vp) logits) and the attention buffer
+    // (L*B*NH*T*T); no optimizer state is present.
+    size_t free_mem, total_mem;
+    cudaCheck(cudaMemGetInfo(&free_mem, &total_mem));
     size_t bytes_per_sequence = 0;
     for (size_t i = 0; i < NUM_ACTIVATION_TENSORS; i++)
     {
         bytes_per_sequence += model->acts_specs[i].size * sizeof_dtype(model->acts_specs[i].type) / B;
     }
-    printf0("memory per sequence: %zu MiB\n", bytes_per_sequence / 1024 / 1024);
-    printf0(" -> estimated maximum batch size: %zu\n", B + free / bytes_per_sequence);
+    printf0("device memory usage: %zu MiB / %zu MiB\n", (total_mem - free_mem) >> 20, total_mem >> 20);
+    printf0("memory per sequence: %zu MiB\n", bytes_per_sequence >> 20);
+    printf0(" -> estimated maximum batch size: %zu\n", B + free_mem / bytes_per_sequence);
 }
 static void allocate_adapters(GPT2 *model, int B, int T)
 {
@@ -553,9 +551,9 @@ static void allocate_adapters(GPT2 *model, int B, int T)
     size_t ne_up_b = (size_t)L * C;
     model->adapter_param_elems = ne_down_w + ne_down_b + ne_up_w + ne_up_b;
     size_t bytes = model->adapter_param_elems * sizeof(floatX);
+    // Inference: only the parameter copy is allocated; the equal-sized
+    // gradient buffer is a training-only cost and adapter_backward is absent.
     cudaCheck(cudaMalloc(&model->adapter_params_mem, bytes));
-    cudaCheck(cudaMalloc(&model->adapter_grads_mem, bytes));
-    cudaCheck(cudaMemset(model->adapter_grads_mem, 0, bytes));
 
     char *p = (char *)model->adapter_params_mem;
     model->adapter.down_w = (floatX *)p;
@@ -565,15 +563,6 @@ static void allocate_adapters(GPT2 *model, int B, int T)
     model->adapter.up_w = (floatX *)p;
     p += ne_up_w * sizeof(floatX);
     model->adapter.up_b = (floatX *)p;
-
-    p = (char *)model->adapter_grads_mem;
-    model->adapter_grads.down_w = (floatX *)p;
-    p += ne_down_w * sizeof(floatX);
-    model->adapter_grads.down_b = (floatX *)p;
-    p += ne_down_b * sizeof(floatX);
-    model->adapter_grads.up_w = (floatX *)p;
-    p += ne_up_w * sizeof(floatX);
-    model->adapter_grads.up_b = (floatX *)p;
 
     // activations
     size_t ne_h = (size_t)L * B * T * r;
@@ -606,7 +595,7 @@ static void allocate_adapters(GPT2 *model, int B, int T)
 
 void load_adapter(const char *filename, GPT2 *model, int *B, int *L, int *C, int *r, int *T)
 {
-    FILE *adapter_file = fopenCheck(filename, "r");
+    FILE *adapter_file = fopenCheck(filename, "rb");
     freadCheck(B, sizeof(int), 1, adapter_file);
     freadCheck(L, sizeof(int), 1, adapter_file);
     freadCheck(C, sizeof(int), 1, adapter_file);
@@ -664,6 +653,132 @@ void adapter_forward_add(
     matmul_forward_cublaslt(scratch_btc, h_btr, up_w, up_b, B, T, r, C, main_stream);
     // out += scratch
     residual_forward(out_btc, out_btc, scratch_btc, B * T * C, main_stream);
+}
+
+// ----------------------------------------------------------------------------
+// LoRA offload HAL
+// ----------------------------------------------------------------------------
+// Weight update, for rank r, scaling alpha and trainable B (C,r) / A (r,C):
+//     DeltaW = (alpha / r) * B * A                shape (C,C)
+// Applied to an input X (B*T,C):
+//     X * DeltaW = (alpha / r) * (X * B) * A
+//     (B*T,C) * (C,C) = (B*T,C)
+// The intermediate H = X*B is (B*T,r), so the flops are 2*B*T*C*r (down) plus
+// 2*B*T*r*C (up) instead of 2*B*T*C*C for a dense update.
+// In this program the same B/A pair serves both the Q projection (qkv_offset 0)
+// and the V projection (qkv_offset 2C) of the fused (B,T,3C) QKV buffer.
+static const char *g_lora_backend = "gpu_mock";
+static bool g_fpga_notice_done = false;
+
+// qkv_out[(b*T + t)*3C + qkv_offset + c] += scale * delta_btc[(b*T + t)*C + c]
+// Grid: one block per token, one thread per channel c. The destination stride
+// is 3C because Q, K and V are interleaved per token in the QKV buffer; the
+// source stride is C because delta is a dense (B*T,C) matrix.
+__global__ void lora_add_strided_kernel(floatX *qkv_out, const floatX *delta_btc,
+                                        int B, int T, int C, float scale, int qkv_offset)
+{
+    int bt = blockIdx.x;
+    int c = blockIdx.y * blockDim.x + threadIdx.x;
+    if (bt >= B * T || c >= C) return;
+    size_t src = (size_t)bt * C + c;
+    size_t dst = (size_t)bt * 3 * C + qkv_offset + c;
+#if defined(ENABLE_BF16)
+    qkv_out[dst] = __float2bfloat16(__bfloat162float(qkv_out[dst]) + scale * __bfloat162float(delta_btc[src]));
+#elif defined(ENABLE_FP16)
+    qkv_out[dst] = __float2half(__half2float(qkv_out[dst]) + scale * __half2float(delta_btc[src]));
+#else
+    qkv_out[dst] += scale * delta_btc[src];
+#endif
+}
+
+// Hardware boundary for the future FPGA path: the accelerator exposes a 64 KiB
+// AXI-MM BRAM chunk, and one token's delta row is 2C bytes in BF16 (C channels
+// for Q plus C for V). Hence one chunk holds 65536 / (2C) tokens; with C=768
+// that is 42 tokens per chunk and a 64-token step spans two chunks. This is a
+// documentation constant only -- no DMA or ioctl is performed here.
+void lora_offload_dispatch(floatX *qkv_out, const floatX *x_in, floatX *h_btr,
+                           floatX *delta_btc, const floatX *B_w, const floatX *A_w,
+                           int B, int T, int C, int r, float scale, int qkv_offset,
+                           const char *backend)
+{
+    if (strcmp(backend, "fpga_stub") == 0)
+    {
+        if (!g_fpga_notice_done)
+        {
+            int tokens_per_chunk = 65536 / (2 * C);
+            printf0("[lora] fpga_stub: 64 KiB AXI-MM chunk covers %d tokens (2C=%d B/token); "
+                    "real B,A and the DMA/ioctl path are not present, falling back to gpu_mock\n",
+                    tokens_per_chunk, 2 * C);
+            g_fpga_notice_done = true;
+        }
+        backend = "gpu_mock";
+    }
+    if (strcmp(backend, "gpu_mock") != 0)
+    {
+        fprintf(stderr, "Unknown LoRA backend '%s'\n", backend);
+        exit(EXIT_FAILURE);
+    }
+    // cuBLASLt's descriptor API is non-const even though it only reads the
+    // operands, so the HAL's const weight pointers are cast at the boundary.
+    floatX *x_nc = const_cast<floatX *>(x_in);
+    floatX *bw_nc = const_cast<floatX *>(B_w);
+    floatX *aw_nc = const_cast<floatX *>(A_w);
+    // H = X * B: (B*T,C) x (C,r) -> (B*T,r)
+    matmul_forward_cublaslt(h_btr, x_nc, bw_nc, NULL, B, T, C, r, main_stream);
+    // Delta = H * A: (B*T,r) x (r,C) -> (B*T,C), with scale folded in below.
+    matmul_forward_cublaslt(delta_btc, h_btr, aw_nc, NULL, B, T, r, C, main_stream);
+    // Strided add into the Q or V slice of the interleaved (B,T,3C) buffer.
+    dim3 block(C < 256 ? C : 256);
+    dim3 grid(B * T, CEIL_DIV(C, block.x));
+    lora_add_strided_kernel<<<grid, block, 0, main_stream>>>(qkv_out, delta_btc, B, T, C, scale, qkv_offset);
+    cudaCheck(cudaGetLastError());
+}
+
+// Host-side float -> floatX conversion for checkpoint/adapter uploads.
+static inline floatX to_floatX_host(float v)
+{
+#if defined(ENABLE_BF16)
+    return __float2bfloat16(v);
+#elif defined(ENABLE_FP16)
+    return __float2half(v);
+#else
+    return v;
+#endif
+}
+
+// LoRA parameters: per layer, B is (C,r) and A is (r,C). Following the harness
+// spec, B ~ N(0, 0.02^2) and A = 0, so DeltaW = 0 at initialization and the
+// mock path is numerically identical to base until A is trained.
+static void allocate_lora(GPT2 *model, int B, int T)
+{
+    const int L = model->config.num_layers;
+    const int C = model->config.channels;
+    const int r = model->lora_rank;
+    size_t ne_B = (size_t)L * C * r;
+    size_t ne_A = (size_t)L * r * C;
+    size_t ne = ne_B + ne_A;
+    cudaCheck(cudaMalloc(&model->lora_mem, ne * sizeof(floatX)));
+    model->lora_B = (floatX *)model->lora_mem;
+    model->lora_A = model->lora_B + ne_B;
+
+    float *tmp = (float *)mallocCheck(ne * sizeof(float));
+    mt19937_state rng_state;
+    manual_seed(&rng_state, 1337);
+    normal_(tmp, ne_B, 0.0f, 0.02f, &rng_state);
+    memset(tmp + ne_B, 0, ne_A * sizeof(float));
+    // Convert the FP32 host values to floatX before upload: a float is 4 bytes
+    // but BF16/FP16 is 2, so a direct 4-byte copy would overflow the buffer.
+    floatX *tmpX = (floatX *)mallocCheck(ne * sizeof(floatX));
+    for (size_t i = 0; i < ne; i++) tmpX[i] = to_floatX_host(tmp[i]);
+    cudaCheck(cudaMemcpy(model->lora_mem, tmpX, ne * sizeof(floatX), cudaMemcpyHostToDevice));
+    free(tmpX);
+    free(tmp);
+
+    cudaCheck(cudaMalloc(&model->lora_h_mem, (size_t)B * T * r * sizeof(floatX)));
+    model->lora_h = (floatX *)model->lora_h_mem;
+    printf0("[lora] r=%d alpha=%.3f scale=alpha/r=%.6f params=%.2fM backend=%s\n",
+            r, model->lora_alpha, model->lora_alpha / (float)r,
+            (double)ne / 1e6, g_lora_backend);
 }
 void gpt2_forward(GPT2 *model, const int *inputs, size_t B, size_t T)
 {
@@ -744,6 +859,17 @@ void gpt2_forward(GPT2 *model, const int *inputs, size_t B, size_t T)
 #ifdef ENABLE_CUDNN
         float *l_att = (float *)acts.att + l * B * NH * T; // cuDNN needs a smaller FP32 tensor
         matmul_forward_cublaslt(l_qkvr, l_ln1, l_qkvw, l_qkvb, B, T, C, 3 * C, main_stream);
+        if (model->use_lora)
+        {
+            // Q slice: offset 0; V slice: offset 2C (row layout [Q|K|V]).
+            floatX *lb = model->lora_B + (size_t)l * C * model->lora_rank;
+            floatX *la = model->lora_A + (size_t)l * model->lora_rank * C;
+            float sc = model->lora_alpha / (float)model->lora_rank;
+            lora_offload_dispatch(l_qkvr, l_ln1, model->lora_h, acts.scratch_btc,
+                                  lb, la, B, T, C, model->lora_rank, sc, 0, g_lora_backend);
+            lora_offload_dispatch(l_qkvr, l_ln1, model->lora_h, acts.scratch_btc,
+                                  lb, la, B, T, C, model->lora_rank, sc, 2 * C, g_lora_backend);
+        }
         attention_forward_cudnn(l_atty, (float *)l_att, l_qkvr, B, T, NH, C, main_stream);
 #else
         floatX *l_att = acts.att + l * B * NH * T * T;
@@ -754,6 +880,17 @@ void gpt2_forward(GPT2 *model, const int *inputs, size_t B, size_t T)
         // these are only needed as scratchpads for the forward pass, but
         // need not be stored for backward
         matmul_forward_cublaslt(scratch, l_ln1, l_qkvw, l_qkvb, B, T, C, 3 * C, main_stream);
+        if (model->use_lora)
+        {
+            // Q slice: offset 0; V slice: offset 2C (row layout [Q|K|V]).
+            floatX *lb = model->lora_B + (size_t)l * C * model->lora_rank;
+            floatX *la = model->lora_A + (size_t)l * model->lora_rank * C;
+            float sc = model->lora_alpha / (float)model->lora_rank;
+            lora_offload_dispatch(scratch, l_ln1, model->lora_h, acts.scratch_btc,
+                                  lb, la, B, T, C, model->lora_rank, sc, 0, g_lora_backend);
+            lora_offload_dispatch(scratch, l_ln1, model->lora_h, acts.scratch_btc,
+                                  lb, la, B, T, C, model->lora_rank, sc, 2 * C, g_lora_backend);
+        }
         attention_forward(l_atty, l_qkvr, l_att, scratch, B, T, C, NH, main_stream);
 #endif
         matmul_forward_cublaslt(scratch, l_atty, l_attprojw, l_attprojb, B, T, C, C, main_stream);
@@ -821,76 +958,434 @@ void common_free(GPT2 &model)
 #endif
 }
 
-int main(int argc, char *argv[]) {
-    const char *model_path = "model.bin";
-    const char *adapter_path = "adapter_params.bin";
-    int genT = 64;
-    int B = 1;
-    int T = 1024;
-
-    for (int i = 1; i < argc; i += 2) {
-        if (i + 1 >= argc) break;
-        if (strcmp(argv[i], "-e") == 0) model_path = argv[i + 1];
-        else if (strcmp(argv[i], "-a") == 0) adapter_path = argv[i + 1];
-        else if (strcmp(argv[i], "-g") == 0) genT = atoi(argv[i + 1]);
-        else if (strcmp(argv[i], "-t") == 0) T = atoi(argv[i + 1]);
+// ============================================================================
+// Prompt tokenization
+// ============================================================================
+// GPT-2 maps each raw byte to a printable Unicode codepoint ("byte-level BPE")
+// before applying merges. Vocabulary ids 0..255 are exactly that byte alphabet
+// in bytes_to_unicode() order. We rebuild the 256 entries, map the input text
+// into that alphabet, then greedily match the longest vocabulary string at each
+// position. This yields valid GPT-2-style token ids but is not the canonical
+// merge-rank BPE, so the Python harness passes exact HF ids via --ids/--ref-ids
+// for any number that is reported.
+static void gpt2_byte_alphabet(std::string out[256])
+{
+    std::vector<int> bs;
+    for (int b = '!'; b <= '~'; b++) bs.push_back(b);      // 33..126
+    for (int b = 161; b <= 172; b++) bs.push_back(b);      // 161..172
+    for (int b = 174; b <= 255; b++) bs.push_back(b);      // 174..255
+    std::vector<int> cs = bs;
+    int n = 0;
+    for (int b = 0; b < 256; b++)
+    {
+        bool present = false;
+        for (size_t i = 0; i < bs.size(); i++) if (bs[i] == b) { present = true; break; }
+        if (!present) { bs.push_back(b); cs.push_back(256 + n); n++; } // 256..285
     }
+    for (size_t i = 0; i < bs.size(); i++)
+    {
+        int cp = cs[i];
+        std::string s;
+        if (cp < 0x80) s.push_back((char)cp);
+        else if (cp < 0x800)
+        {
+            s.push_back((char)(0xC0 | (cp >> 6)));
+            s.push_back((char)(0x80 | (cp & 0x3F)));
+        }
+        else
+        {
+            s.push_back((char)(0xE0 | (cp >> 12)));
+            s.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+            s.push_back((char)(0x80 | (cp & 0x3F)));
+        }
+        out[bs[i]] = s;
+    }
+}
+
+static void encode_prompt(const Tokenizer &tok, const char *text, std::vector<int> &ids)
+{
+    static std::unordered_map<std::string, int> vocab;
+    if (vocab.empty())
+        for (unsigned int i = 0; i < tok.vocab_size; i++)
+            vocab.emplace(tok.token_table[i], (int)i);
+
+    std::string byte_utf8[256];
+    gpt2_byte_alphabet(byte_utf8);
+    std::string u;
+    for (const unsigned char *q = (const unsigned char *)text; *q; q++)
+        u += byte_utf8[*q];
+
+    size_t pos = 0;
+    while (pos < u.size())
+    {
+        int best_id = -1;
+        size_t best_len = 1;
+        size_t max_len = std::min<size_t>(64, u.size() - pos);
+        for (size_t len = 1; len <= max_len; len++)
+        {
+            std::unordered_map<std::string, int>::iterator it = vocab.find(u.substr(pos, len));
+            if (it != vocab.end()) { best_id = it->second; best_len = len; }
+        }
+        if (best_id < 0) { pos++; continue; } // every single byte exists, so unreachable
+        ids.push_back(best_id);
+        pos += best_len;
+    }
+}
+
+static std::vector<int> read_token_ids(const char *path)
+{
+    FILE *f = fopenCheck(path, "r");
+    std::vector<int> ids;
+    int x;
+    while (fscanf(f, "%d", &x) == 1) ids.push_back(x);
+    fcloseCheck(f);
+    return ids;
+}
+
+// Adapter file layout: five int32 values (B, L, C, r, T) followed by the
+// floatX weights. Only r is needed before allocation: it is the bottleneck
+// width of the down (C,r) and up (r,C) projections.
+static void peek_adapter_header(const char *path, int *hB, int *hL, int *hC, int *hr, int *hT)
+{
+    FILE *f = fopenCheck(path, "rb");
+    freadCheck(hB, sizeof(int), 1, f);
+    freadCheck(hL, sizeof(int), 1, f);
+    freadCheck(hC, sizeof(int), 1, f);
+    freadCheck(hr, sizeof(int), 1, f);
+    freadCheck(hT, sizeof(int), 1, f);
+    fcloseCheck(f);
+}
+
+static inline float to_float_host(floatX x)
+{
+#if defined(ENABLE_BF16)
+    return __bfloat162float(x);
+#elif defined(ENABLE_FP16)
+    return __half2float(x);
+#else
+    return x;
+#endif
+}
+
+static void print_usage()
+{
+    printf("Usage: ./inference_adapter -p <prompt> [options]\n"
+           "  -e <checkpoint>       base GPT-2 weights (default gpt2_124M_bf16.bin)\n"
+           "  -m <base|parallel|lora>  default base\n"
+           "  -a <adapter.bin>      parallel adapter weights (default out_adapter/adapter_params_00001000.bin)\n"
+           "  -r_rank <int>         LoRA rank r (default 32)\n"
+           "  -alpha <float>        LoRA alpha (default 32.0); scale = alpha/r\n"
+           "  --backend <gpu_mock|fpga_stub>  default gpu_mock\n"
+           "  -p <text>             prompt text (approximate GPT-2 byte-level tokenizer)\n"
+           "  --ids <file>          exact prompt token ids (whitespace-separated ints)\n"
+           "  -ref <text>           reference answer for answer-only PPL\n"
+           "  --ref-ids <file>      exact reference token ids\n"
+           "  -g <int>              max new tokens (default 64)\n"
+           "  -t <int>              max sequence length (default 1024)\n"
+           "  --greedy              argmax decoding instead of sampling\n"
+           "  --rep_penalty <float> repetition penalty rho (default 1.0 = off; 1.15 typical)\n"
+           "  --pad <int>           force the forward-pass token multiple for all modes\n"
+           "                        (default: auto = 64, or 4096/r for parallel)\n"
+           "  -s <int>              sampling seed (default 1337)\n");
+}
+
+int main(int argc, char *argv[]) {
+    const char *model_path = "gpt2_124M_bf16.bin";
+    const char *adapter_path = "out_adapter/adapter_params_00001000.bin";
+    const char *mode = "base";
+    const char *backend = "gpu_mock";
+    const char *prompt_text = NULL;
+    const char *ref_text = NULL;
+    const char *ids_path = NULL;
+    const char *ref_ids_path = NULL;
+    int genT = 64;
+    int T = 1024;
+    int rank = 32;
+    int seed = 1337;
+    float alpha = 32.0f;
+    bool greedy = false;
+    // rho = 1.0 disables the penalty; >1.0 discourages tokens already generated.
+    float rep_penalty = 1.0f;
+    int pad_override = 0; // 0 = auto, else forced forward-length multiple in tokens
+
+    // Non-paired parser: boolean flags (--greedy) coexist with value flags.
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (!strcmp(a, "-e") && i + 1 < argc) model_path = argv[++i];
+        else if (!strcmp(a, "-m") && i + 1 < argc) mode = argv[++i];
+        else if (!strcmp(a, "-a") && i + 1 < argc) adapter_path = argv[++i];
+        else if ((!strcmp(a, "-r_rank") || !strcmp(a, "--rank")) && i + 1 < argc) rank = atoi(argv[++i]);
+        else if (!strcmp(a, "-alpha") && i + 1 < argc) alpha = (float)atof(argv[++i]);
+        else if (!strcmp(a, "--backend") && i + 1 < argc) backend = argv[++i];
+        else if (!strcmp(a, "-p") && i + 1 < argc) prompt_text = argv[++i];
+        else if (!strcmp(a, "--ids") && i + 1 < argc) ids_path = argv[++i];
+        else if (!strcmp(a, "-ref") && i + 1 < argc) ref_text = argv[++i];
+        else if (!strcmp(a, "--ref-ids") && i + 1 < argc) ref_ids_path = argv[++i];
+        else if (!strcmp(a, "-g") && i + 1 < argc) genT = atoi(argv[++i]);
+        else if (!strcmp(a, "-t") && i + 1 < argc) T = atoi(argv[++i]);
+        else if (!strcmp(a, "-s") && i + 1 < argc) seed = atoi(argv[++i]);
+        else if (!strcmp(a, "--greedy")) greedy = true;
+        else if (!strcmp(a, "--rep_penalty") && i + 1 < argc) rep_penalty = (float)atof(argv[++i]);
+        else if (!strcmp(a, "--pad") && i + 1 < argc) pad_override = atoi(argv[++i]);
+        else if (!strcmp(a, "-h") || !strcmp(a, "--help")) { print_usage(); return 0; }
+        else { fprintf(stderr, "Unknown or incomplete argument: %s\n", a); print_usage(); return 1; }
+    }
+    if (strcmp(mode, "base") && strcmp(mode, "parallel") && strcmp(mode, "lora")) {
+        fprintf(stderr, "Bad -m %s (expected base|parallel|lora)\n", mode); return 1;
+    }
+    if (strcmp(backend, "gpu_mock") && strcmp(backend, "fpga_stub")) {
+        fprintf(stderr, "Bad --backend %s (expected gpu_mock|fpga_stub)\n", backend); return 1;
+    }
+    if (!prompt_text && !ids_path)
+        prompt_text = "User: What is George Mason University?\nAssistant:";
+    g_lora_backend = backend;
+    const bool use_parallel = !strcmp(mode, "parallel");
+    const bool use_lora = !strcmp(mode, "lora");
 
     common_start();
-
     GPT2 model;
     gpt2_init_common(&model);
     gpt2_build_from_checkpoint(&model, model_path);
 
-    model.use_adapters = 1;
-    gpt2_allocate_state(&model, B, T);
+    model.use_adapters = use_parallel ? 1 : 0;
+    model.use_lora = use_lora ? 1 : 0;
+    model.lora_rank = rank;
+    model.lora_alpha = alpha;
 
-    allocate_adapters(&model, B, T);
-    int a_B = 0, a_L = 0, a_C = 0, a_r = 0, a_T = 0;
-    load_adapter(adapter_path, &model, &a_B, &a_L, &a_C, &a_r, &a_T);
-    printf("Loaded adapters: dim=%d, layers=%d, channels=%d\n", a_r, a_L, a_C);
+    // Peek the adapter header so allocate_adapters uses the trained rank r
+    // instead of the default 32. Header is (B, L, C, r, T).
+    if (use_parallel) {
+        int hB = 0, hL = 0, hC = 0, hr = 0, hT = 0;
+        peek_adapter_header(adapter_path, &hB, &hL, &hC, &hr, &hT);
+        if (hL != model.config.num_layers || hC != model.config.channels) {
+            fprintf(stderr, "Adapter header L=%d C=%d does not match model L=%d C=%d\n",
+                    hL, hC, model.config.num_layers, model.config.channels);
+            return 1;
+        }
+        model.adapter_dim = hr;
+        printf("[adapter] header B=%d L=%d C=%d r=%d T=%d -> adapter_dim=%d\n",
+               hB, hL, hC, hr, hT, model.adapter_dim);
+    }
+
+    const int B = 1;
+    gpt2_allocate_state(&model, B, T);
+    if (use_parallel) {
+        allocate_adapters(&model, B, T);
+        int a_B = 0, a_L = 0, a_C = 0, a_r = 0, a_T = 0;
+        load_adapter(adapter_path, &model, &a_B, &a_L, &a_C, &a_r, &a_T);
+        printf("Loaded parallel adapter: dim=%d, layers=%d, channels=%d\n", a_r, a_L, a_C);
+    }
+    if (use_lora) allocate_lora(&model, B, T);
 
     Tokenizer tokenizer;
     tokenizer_init(&tokenizer, "gpt2_tokenizer.bin");
+    if (!tokenizer.init_ok) { fprintf(stderr, "Could not load gpt2_tokenizer.bin\n"); return 1; }
+    const int V = model.config.vocab_size;          // 50257 real logits
+    const int Vp = model.config.padded_vocab_size;  // 50304 row stride
+    const int eot_token = tokenizer.eot_token;      // <|endoftext|> = 50256
 
-    int *gen_tokens = (int *)mallocCheck(B * T * sizeof(int));
-    floatX *cpu_logits_raw = (floatX *)mallocCheck(model.config.vocab_size * sizeof(floatX));
-    float *cpu_logits = (float *)mallocCheck(model.config.vocab_size * sizeof(float));
+    std::vector<int> prompt_ids, ref_ids;
+    if (ids_path) prompt_ids = read_token_ids(ids_path);
+    else encode_prompt(tokenizer, prompt_text, prompt_ids);
+    if (ref_ids_path) ref_ids = read_token_ids(ref_ids_path);
+    else if (ref_text) encode_prompt(tokenizer, ref_text, ref_ids);
 
-    unsigned long long sample_rng_state = 1337;
-    int eot_token = tokenizer.init_ok ? tokenizer.eot_token : 50256;
-    for (int i = 0; i < B * T; ++i) gen_tokens[i] = eot_token;
-
-    printf("Generating tokens:\n---\n");
-    for (int t = 1; t < genT; t++) {
-        int current_seq_len = CEIL_DIV(t, min(T, 256)) * min(T, 256);
-        gpt2_forward(&model, gen_tokens, 1, current_seq_len);
-
-        floatX *logits = model.acts.output + (t - 1) * model.config.padded_vocab_size;
-        cudaCheck(cudaMemcpy(cpu_logits_raw, logits, model.config.vocab_size * sizeof(floatX), cudaMemcpyDeviceToHost));
-
-        for (int i = 0; i < model.config.vocab_size; i++) {
-            cpu_logits[i] = (float)cpu_logits_raw[i];
-        }
-
-        float coin = random_f32(&sample_rng_state);
-        int next_token = sample_softmax(cpu_logits, model.config.vocab_size, coin);
-        gen_tokens[t] = next_token;
-
-        if (tokenizer.init_ok) {
-            safe_printf(tokenizer_decode(&tokenizer, next_token));
-        } else {
-            printf("%d ", next_token);
-        }
-        fflush(stdout);
+    if (prompt_ids.empty()) prompt_ids.push_back(eot_token);
+    if ((int)prompt_ids.size() > T) {
+        fprintf(stderr, "Warning: prompt has %zu tokens; truncating to T=%d\n", prompt_ids.size(), T);
+        prompt_ids.resize(T);
     }
-    printf("\n---\n");
+    for (size_t i = 0; i < ref_ids.size(); i++)
+        if (ref_ids[i] < 0 || ref_ids[i] >= V) {
+            fprintf(stderr, "Reference token %d out of vocab range [0,%d)\n", ref_ids[i], V);
+            return 1;
+        }
+    const int P = (int)prompt_ids.size();
+
+    // Forward lengths must satisfy each path's vectorization. The parallel
+    // adapter's GELU needs N = B*T*r divisible by block_size*x128::size
+    // (512*8 = 4096 elements), so T must be a multiple of 4096/r (128 for
+    // r=32). Base and LoRA only need a 64-token GEMM tile alignment.
+    //
+    // --pad <int> forces the *same* multiple in every mode. Latency scales
+    // with the padded token count (each forward does 2*B*T*C matmuls per
+    // layer), so comparing base (T=64k) against parallel (T=128k) mixes a
+    // padding cost into the adapter overhead. Forcing e.g. 128 in all three
+    // modes makes total_ms / decode_tok_s a like-for-like measurement.
+    // The override is rounded up to a multiple of the mode's own minimum so
+    // the GELU divisibility constraint above can never be violated.
+    const int min_mult = use_parallel ? (int)CEIL_DIV(4096, model.adapter_dim) : 64;
+    int pad_mult = min_mult;
+    if (pad_override > 0) {
+        pad_mult = (int)CEIL_DIV(pad_override, min_mult) * min_mult;
+        printf("[pad] forced forward multiple %d -> %d (mode minimum %d)\n",
+               pad_override, pad_mult, min_mult);
+    }
+
+    int *gen_tokens = (int *)mallocCheck((size_t)T * sizeof(int));
+    for (int i = 0; i < T; i++) gen_tokens[i] = eot_token; // padding is masked by causality
+    for (int i = 0; i < P; i++) gen_tokens[i] = prompt_ids[i];
+
+    floatX *cpu_logits_raw = (floatX *)mallocCheck((size_t)V * sizeof(floatX));
+    float *cpu_logits = (float *)mallocCheck((size_t)V * sizeof(float));
+    unsigned long long sample_rng_state = (unsigned long long)seed;
+
+    auto now_ms = []() {
+        return std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    // Copy row `row` of the (B,T,Vp) logits to host. Row row holds P(token | positions <= row).
+    auto fetch_logits = [&](int row) {
+        floatX *src = model.acts.output + (size_t)row * Vp;
+        cudaCheck(cudaMemcpy(cpu_logits_raw, src, (size_t)V * sizeof(floatX), cudaMemcpyDeviceToHost));
+        for (int i = 0; i < V; i++) cpu_logits[i] = to_float_host(cpu_logits_raw[i]);
+    };
+    auto sample_next = [&](int row) {
+        fetch_logits(row);
+        // Repetition penalty (Keskar et al. 2019, "Ctrl": preventing the model
+        // from repeating itself; identical to HuggingFace's
+        // RepetitionPenaltyLogits). For every token id t that already occurs in
+        // gen_tokens[0..row] (the causal prefix, including the prompt):
+        //     z'[t] = z[t] / rho    if z[t] > 0
+        //     z'[t] = z[t] * rho    if z[t] <= 0
+        // with rho = rep_penalty. Why the sign matters: softmax(z)_t is strictly
+        // increasing in z_t, so a penalty must *lower* z_t. For z_t > 0 division
+        // by rho > 1 shrinks it toward 0. For z_t < 0 that same division would
+        // move it toward 0, i.e. *raise* it and boost its probability -- the
+        // opposite of a penalty. Multiplying a negative z_t by rho > 1 makes it
+        // more negative, which is the intended direction. The two branches are
+        // therefore one monotone, sign-aware rule: |z'[t]| = rho * |z_t| with
+        // sign preserved. rho = 1.0 is the identity, so the default path is
+        // numerically untouched.
+        //
+        // Each distinct token id is penalized exactly once (HF semantics):
+        // re-applying rho per occurrence would compound rho^count and make the
+        // penalty depend on how many duplicates the prefix holds.
+        if (rep_penalty != 1.0f && row >= 0) {
+            static std::vector<char> seen;
+            if ((int)seen.size() != V) seen.assign(V, 0);
+            int n_seen = 0;
+            for (int i = 0; i <= row && i < T; i++) {
+                int tok = gen_tokens[i];
+                if (tok < 0 || tok >= V || seen[tok]) continue; // skip padding/out-of-range/dupes
+                seen[tok] = 1;
+                n_seen++;
+                float z = cpu_logits[tok];
+                cpu_logits[tok] = (z > 0.0f) ? z / rep_penalty : z * rep_penalty;
+            }
+            // Clear only the marked entries; a full memset per token would cost
+            // more than the O(row) scan it replaces.
+            for (int i = 0; i <= row && i < T; i++) {
+                int tok = gen_tokens[i];
+                if (tok >= 0 && tok < V) seen[tok] = 0;
+            }
+            (void)n_seen; // count kept only for clarity; notice prints before the answer
+        }
+        if (greedy) {
+            int best = 0;
+            for (int i = 1; i < V; i++) if (cpu_logits[i] > cpu_logits[best]) best = i;
+            return best;
+        }
+        // sample_softmax: p_i = exp(z_i - max z) / sum_j exp(z_j - max z).
+        float coin = random_f32(&sample_rng_state);
+        return sample_softmax(cpu_logits, V, coin);
+    };
+
+    double t_start = now_ms();
+    double t_first_token = t_start;
+
+    // Prefill: one forward over the prompt. Length is rounded up to a multiple
+    // of 64 for GEMM tile alignment and capped at T; padded rows are eot and
+    // are invisible to the last prompt position because attention is causal.
+    int pos = P; // index of the next token to be written
+    int prefill_len = CEIL_DIV(P, pad_mult) * pad_mult;
+    if (prefill_len > T) prefill_len = T;
+    if (prefill_len < P) prefill_len = P;
+    gpt2_forward(&model, gen_tokens, B, prefill_len);
+
+    // Printed before the block so the notice never lands inside RESPONSE
+    // START/END, which the Python harness parses as the answer text.
+    if (rep_penalty != 1.0f)
+        printf("[rep_penalty] rho=%.3f applied to each distinct prefix token"
+               " (z/rho if z>0, z*rho if z<=0)\n", rep_penalty);
+    printf("=== RESPONSE START ===\n");
+    int generated = 0;
+    while (generated < genT && pos < T) {
+        int next_token = sample_next(pos - 1); // logits at the last written token
+        if (generated == 0) t_first_token = now_ms(); // TTFT = prefill + first sample
+        if (next_token == eot_token) break;
+        gen_tokens[pos] = next_token;
+        pos++;
+        generated++;
+        safe_printf(tokenizer_decode(&tokenizer, next_token));
+        fflush(stdout);
+        if (generated >= genT || pos >= T) break;
+        int decode_len = CEIL_DIV(pos, pad_mult) * pad_mult;
+        if (decode_len > T) decode_len = T;
+        if (decode_len < pos) decode_len = pos;
+        gpt2_forward(&model, gen_tokens, B, decode_len);
+    }
+    double t_end = now_ms();
+    printf("\n=== RESPONSE END ===\n");
+
+    // Answer-only perplexity. For reference tokens y_0..y_{M-1} at absolute
+    // positions P..P+M-1, the prediction for y_i is the logits row P+i-1.
+    //     CE_i = -log softmax(z_{P+i-1})[y_i]
+    //          = -(z[y_i] - m) + log sum_v exp(z[v] - m),  m = max_v z[v]
+    //     PPL  = exp((1/M) * sum_i CE_i)
+    // The shift by m leaves softmax unchanged and avoids overflow; the sum is
+    // accumulated in double. No prompt tokens are scored.
+    double ppl = -1.0;
+    int ref_used = 0;
+    if (!ref_ids.empty() && P < T) {
+        int M = (int)ref_ids.size();
+        if (P + M > T) {
+            M = T - P;
+            fprintf(stderr, "Warning: reference truncated to %d tokens by T=%d\n", M, T);
+        }
+        if (M > 0) {
+            int ppl_len = CEIL_DIV(P + M, pad_mult) * pad_mult;
+            if (ppl_len > T) ppl_len = T;
+            if (ppl_len < P + M) ppl_len = P + M;
+            std::vector<int> seq(ppl_len, eot_token);
+            for (int i = 0; i < P; i++) seq[i] = prompt_ids[i];
+            for (int i = 0; i < M; i++) seq[P + i] = ref_ids[i];
+            gpt2_forward(&model, seq.data(), B, ppl_len);
+
+            double nll = 0.0;
+            for (int i = 0; i < M; i++) {
+                fetch_logits(P - 1 + i);
+                double m = (double)cpu_logits[0];
+                for (int v = 1; v < V; v++) if ((double)cpu_logits[v] > m) m = (double)cpu_logits[v];
+                double sum = 0.0;
+                for (int v = 0; v < V; v++) sum += exp((double)cpu_logits[v] - m);
+                int tgt = ref_ids[i];
+                nll += -(double)cpu_logits[tgt] + m + log(sum);
+            }
+            ref_used = M;
+            ppl = exp(nll / (double)M);
+        }
+    }
+
+    double total_ms = t_end - t_start;
+    double ttft_ms = t_first_token - t_start;
+    // Decode throughput excludes the first token: generated-1 tokens come from
+    // the incremental loop over (t_end - t_first_token) milliseconds.
+    double decode_tok_s = (generated > 1 && t_end > t_first_token)
+                              ? (double)(generated - 1) / ((t_end - t_first_token) / 1000.0)
+                              : 0.0;
+    char ppl_buf[64];
+    if (ppl >= 0.0) snprintf(ppl_buf, sizeof(ppl_buf), "%.4f", ppl);
+    else snprintf(ppl_buf, sizeof(ppl_buf), "n/a");
+    printf("METRICS mode=%s backend=%s prompt_tok=%d gen_tok=%d ttft_ms=%.3f "
+           "decode_tok_s=%.3f total_ms=%.3f ppl=%s\n",
+           mode, backend, P, generated, ttft_ms, decode_tok_s, total_ms, ppl_buf);
+    (void)ref_used;
 
     free(gen_tokens);
     free(cpu_logits_raw);
     free(cpu_logits);
     tokenizer_free(&tokenizer);
     common_free(model);
-
     return 0;
 }

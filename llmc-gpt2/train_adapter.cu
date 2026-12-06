@@ -9,6 +9,7 @@ GPT-2 Transformer Neural Net training loop. See README.md for usage.
 #include <string_view>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <math.h> // included for FORWARD-ONLY BENCHMARK
 // ----------- CPU utilities -----------
 // defines: fopenCheck, freadCheck, fcloseCheck, fseekCheck, mallocCheck
 // defines: create_dir_if_not_exists, find_max_step, ends_with_bin
@@ -581,15 +582,6 @@ void gpt2_build_from_checkpoint(GPT2 *model, const char *checkpoint_path, bool w
     // the master weights that are instead stored in the state .bin file.
     // In that case, this function mostly loads the model hyperparameters from the header.
 
-    if (PRECISION_MODE == PRECISION_FP16)
-    {
-        // TODO for later perhaps, would require us dynamically converting the
-        // model weights from fp32 to fp16 online, here in this function, or writing
-        // the fp16 weights directly from Python, which we only do for fp32/bf16 atm.
-        fprintf(stderr, "build_from_checkpoint() does not support fp16 right now.\n");
-        exit(EXIT_FAILURE);
-    }
-
     // read in model from a checkpoint file
     FILE *model_file = fopenCheck(checkpoint_path, "rb");
     int model_header[256];
@@ -610,6 +602,8 @@ void gpt2_build_from_checkpoint(GPT2 *model, const char *checkpoint_path, bool w
     }
 
     // check if the precision mode of the checkpoing matches the model precision
+    // FP16 is used on Volta, which has no BF16 GEMM support, so it accepts
+    // either a v3 (fp32) or v5 (bf16) checkpoint and converts during load.
     if (weight_init)
     {
         if (PRECISION_MODE == PRECISION_BF16 && version != 5)
@@ -642,7 +636,33 @@ void gpt2_build_from_checkpoint(GPT2 *model, const char *checkpoint_path, bool w
     if (weight_init)
     {
         assert(model->params_memory != NULL);
-        file_to_device(model->params_memory, model_file, model->num_parameters_bytes, IO_BUF_SIZE, main_stream);
+        if (PRECISION_MODE == PRECISION_FP16)
+        {
+            const size_t n = model->num_parameters;
+            const size_t src_bytes = (version == 3) ? sizeof(float) : sizeof(unsigned short);
+            void *host_src = mallocCheck(n * src_bytes);
+            freadCheck(host_src, src_bytes, n, model_file);
+            __half *host_dst = (__half *)mallocCheck(n * sizeof(__half));
+            for (size_t i = 0; i < n; i++)
+            {
+                float f;
+                if (version == 3) {
+                    f = ((const float *)host_src)[i];
+                } else {
+                    unsigned int u = ((const unsigned short *)host_src)[i] << 16;
+                    memcpy(&f, &u, sizeof(f));
+                }
+                host_dst[i] = __float2half_rn(f);
+            }
+            cudaCheck(cudaMemcpy(model->params_memory, host_dst, n * sizeof(__half),
+                                 cudaMemcpyHostToDevice));
+            free(host_src);
+            free(host_dst);
+        }
+        else
+        {
+            file_to_device(model->params_memory, model_file, model->num_parameters_bytes, IO_BUF_SIZE, main_stream);
+        }
     }
     fcloseCheck(model_file);
 
@@ -1998,6 +2018,12 @@ int main(int argc, char *argv[])
     bool init_from_file = false;
     char *adapter_load_filename = nullptr;
 
+    // start of  section for option variables for FORWARD-ONLY BENCHMARK
+    int bench_forward = 0; 
+    const char *bench_env = getenv("BENCH_FORWARD");
+    if (bench_env != NULL) { bench_forward = atoi(bench_env); }
+    // end of section for option variables for FORWARD-ONLY BENCHMARK
+
     for (int i = 1; i < argc; i += 2)
     {
         if (i + 1 >= argc)
@@ -2443,6 +2469,60 @@ int main(int argc, char *argv[])
     printf0("Train num batches: %d\n", train_num_batches);
 
     printf0("step= %d\n", step);
+    // ---------------- FORWARD-ONLY BENCHMARK ----------------
+    // Replicates the measurement in Table 1 of Hu et al. 2021 (arXiv:2106.09685):
+    // latency of a single forward pass, no backward, no optimizer update.
+    if (bench_forward)
+    {
+        const int trials = 100;
+        const int warmup = 5;
+        const int seqs[4] = {128, 256, 512, 1024};
+
+        dataloader_next_batch(&train_loader);   // one real batch, reused every trial
+
+        cudaEvent_t bstart, bstop;
+        cudaCheck(cudaEventCreate(&bstart));
+        cudaCheck(cudaEventCreate(&bstop));
+
+	//print line below requires newer branch version of this train_adapter.cu file
+
+     /*   printf("bench_forward B=1 adapter=%s need_grad=%d\n",
+               model.use_adapters ? "ON" : "OFF", model.need_grad); */
+
+        for (int s = 0; s < 4; s++)
+        {
+            int Tb = seqs[s];
+            double total = 0.0, sumsq = 0.0;
+            float mn = 1e30f, mx = -1e30f;
+
+            for (int trial = 0; trial < trials + warmup; trial++)
+            {
+                cudaCheck(cudaEventRecord(bstart, main_stream));
+		gpt2_forward(&model, train_loader.inputs, 1, (size_t)Tb);
+                cudaCheck(cudaEventRecord(bstop, main_stream));
+                cudaCheck(cudaEventSynchronize(bstop));
+
+                float ms;
+                cudaCheck(cudaEventElapsedTime(&ms, bstart, bstop));
+                if (trial >= warmup)
+                {
+                    total += ms; sumsq += (double)ms * ms;
+                    if (ms < mn) mn = ms;
+                    if (ms > mx) mx = ms;
+                }
+            }
+            double mean = total / trials;
+            double var  = sumsq / trials - mean * mean;
+            printf("T=%4d  mean=%.3f ms  std=%.3f  min=%.3f  max=%.3f  tok/s=%.1f\n",
+                   Tb, mean, sqrt(var < 0 ? 0 : var), mn, mx, 1000.0 * Tb / mean);
+        }
+
+        cudaCheck(cudaEventDestroy(bstart));
+        cudaCheck(cudaEventDestroy(bstop));
+        return EXIT_SUCCESS;
+    }
+
+
 
     for (; step <= train_num_batches; step++)
     {

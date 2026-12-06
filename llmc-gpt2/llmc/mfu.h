@@ -4,7 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#if __has_include(<nvml.h>)
+#if 0 //__has_include(<nvml.h>) nvml.h is present on this Jetson but lbinvidia-ml.so.1 is not; force the no-NVML path
 #define USE_NVML 1
 #include <nvml.h>
 #else

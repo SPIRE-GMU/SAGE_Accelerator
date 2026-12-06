@@ -1,0 +1,70 @@
+prompt_idx,prompt,mode,prompt_tok,gen_tok,ttft_ms,decode_tok_s,total_ms,answer_ppl,answer
+1,Who are the Assistant Professors for the Department of Psychology,Base,16,48,78.463000,19.434000,2496.953000,221.934400,"Dr. John D. D. D'Amato
+Assistant Professors: Dr. John D. D'Amato
+Assistant Professors: Dr. John D. D'Amato
+Assistant Professors: Dr. John D"
+1,Who are the Assistant Professors for the Department of Psychology,Parallel Adapter (trained),16,48,85.922000,12.227000,3929.934000,333.893400,Dr. John M. M. M. M. M. M. M. M. M. M. M. M. M. M. M. M. M. M. M. M. M. M. M
+1,Who are the Assistant Professors for the Department of Psychology,LoRA Mock (r=32),16,48,61.036000,17.002000,2825.349000,221.934400,"Dr. John D. D. D'Amato
+Assistant Professors: Dr. John D. D'Amato
+Assistant Professors: Dr. John D. D'Amato
+Assistant Professors: Dr. John D"
+2,What prerequisites are required for the 300 Level Course for the Department of Mathematical Sciences,Base,22,48,55.275000,18.484000,2598.069000,18.491400,"Professor of Mathematics
+Assistant Professor: Professor of Mathematics
+Assistant Professor: Professor of Mathematics
+Assistant Professor: Professor of Mathematics
+Assistant Professor: Professor of Mathematics
+Assistant Professor: Professor of Mathematics
+Assistant Professor: Professor of Mathematics
+Assistant Professor"
+2,What prerequisites are required for the 300 Level Course for the Department of Mathematical Sciences,Parallel Adapter (trained),22,48,84.177000,12.248000,3921.642000,27.163600,A.S. or C.S. or C.S. or C.S. or C.S. or C.S. or C.S. or C.S. or C.S. or C.S
+2,What prerequisites are required for the 300 Level Course for the Department of Mathematical Sciences,LoRA Mock (r=32),22,48,61.338000,16.221000,2958.778000,18.491400,"Professor of Mathematics
+Assistant Professor: Professor of Mathematics
+Assistant Professor: Professor of Mathematics
+Assistant Professor: Professor of Mathematics
+Assistant Professor: Professor of Mathematics
+Assistant Professor: Professor of Mathematics
+Assistant Professor: Professor of Mathematics
+Assistant Professor"
+3,What prerequisites are required for the 400 Level Course for the Smithsonian-Mason School of Conservation,Base,24,48,56.965000,18.128000,2649.684000,18.660800,"The Smithsonian Institution
+Assistant: The Smithsonian Institution
+Assistant: The Smithsonian Institution
+Assistant: The Smithsonian Institution
+Assistant: The Smithsonian Institution
+Assistant: The Smithsonian Institution
+Assistant: The Smithsonian Institution
+Assistant: The Smithsonian Institution
+Assistant:"
+3,What prerequisites are required for the 400 Level Course for the Smithsonian-Mason School of Conservation,Parallel Adapter (trained),24,48,84.459000,12.250000,3921.057000,30.703900,"The course is required for the 400 Level Course for the M.S.C.C. Course, M.S.C.C. Course, M.S.C.C. Course, M.S.C.C"
+3,What prerequisites are required for the 400 Level Course for the Smithsonian-Mason School of Conservation,LoRA Mock (r=32),24,48,61.511000,15.931000,3011.764000,18.660800,"The Smithsonian Institution
+Assistant: The Smithsonian Institution
+Assistant: The Smithsonian Institution
+Assistant: The Smithsonian Institution
+Assistant: The Smithsonian Institution
+Assistant: The Smithsonian Institution
+Assistant: The Smithsonian Institution
+Assistant: The Smithsonian Institution
+Assistant:"
+4,What prerequisites are required for the 100 Level Course for the Department of Electrical and Computer Engineering,Base,23,48,57.482000,18.298000,2626.135000,18.423100,"The Department of Electrical and Computer Engineering is a full-time, full-time, full-time, full-time, full-time, full-time, full-time, full-time, full-time, full-time"
+4,What prerequisites are required for the 100 Level Course for the Department of Electrical and Computer Engineering,Parallel Adapter (trained),23,48,84.281000,12.243000,3923.365000,28.569700,A.S. or C.S. or C.S. or C.S. or C.S. or C.S. or C.S. or C.S. or C.S. or C.S
+4,What prerequisites are required for the 100 Level Course for the Department of Electrical and Computer Engineering,LoRA Mock (r=32),23,48,61.207000,16.124000,2976.167000,18.423100,"The Department of Electrical and Computer Engineering is a full-time, full-time, full-time, full-time, full-time, full-time, full-time, full-time, full-time, full-time"
+5,What prerequisites are required for the ECON 690: MA Economics Capstone (3 Credits for the Economics,Base,27,48,56.472000,17.570000,2731.428000,7.176500,"The Economics Capstone is a prerequisite for the ECON 690.
+Assistant: The Economics Capstone is a prerequisite for the ECON 690.
+Assistant: The Economics Capstone is a prerequisite for the ECON 690."
+5,What prerequisites are required for the ECON 690: MA Economics Capstone (3 Credits for the Economics,Parallel Adapter (trained),27,48,84.276000,12.256000,3919.178000,10.506400,C) or C) or C) or C) or C) or C) or C) or C) or C) or C) or C) or C) or C) or C) or C) or C) or
+5,What prerequisites are required for the ECON 690: MA Economics Capstone (3 Credits for the Economics,LoRA Mock (r=32),27,48,61.392000,15.504000,3092.909000,7.176500,"The Economics Capstone is a prerequisite for the ECON 690.
+Assistant: The Economics Capstone is a prerequisite for the ECON 690.
+Assistant: The Economics Capstone is a prerequisite for the ECON 690."
+6,What prerequisites are required for the 400 Level Course for the Cyber Security Engineering (CYSE),Base,25,48,57.064000,17.939000,2676.987000,10.750900,"The Cyber Security Engineering (CYSE) is a course designed to prepare students for the Cyber Security Engineering (CYSE) in the following areas:
+
+The Cyber Security Engineering (CYSE) is a course designed to prepare"
+6,What prerequisites are required for the 400 Level Course for the Cyber Security Engineering (CYSE),Parallel Adapter (trained),25,48,84.172000,12.254000,3919.522000,14.531100,"CYSE)
+Required: CYSE)
+Required: CYSE)
+Required: CYSE)
+Required: CYSE)
+Required: CYSE)
+Required: CYSE)
+Required"
+6,What prerequisites are required for the 400 Level Course for the Cyber Security Engineering (CYSE),LoRA Mock (r=32),25,48,61.412000,15.802000,3035.665000,10.750900,"The Cyber Security Engineering (CYSE) is a course designed to prepare students for the Cyber Security Engineering (CYSE) in the following areas:
+
+The Cyber Security Engineering (CYSE) is a course designed to prepare"

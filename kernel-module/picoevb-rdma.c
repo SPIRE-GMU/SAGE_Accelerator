@@ -12,6 +12,7 @@
  */
 
 #include <linux/cdev.h>
+#include <linux/delay.h> 
 #include <linux/idr.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
@@ -254,13 +255,11 @@ static int pevb_ioctl_led(struct pevb_file *pevb_file, unsigned long arg)
 
 // removed the below function by maruf
 //static int pevb_ioctl_adder(struct pevb_file *pevb_file, unsigned long arg){
-//---------------------------------------------------------------------------
-
-
+//------------------------------------------------------------------------
 //edited by maruf
 static int pevb_ioctl_adapter(struct pevb_file *pevb_file, unsigned long arg)
 {
-        struct pevb *pevb = pevb_file->pevb;
+       	struct pevb *pevb = pevb_file->pevb;
         struct pci_dev *pdev = pevb->pdev;
         void __user *argp = (void __user *)arg;
         
@@ -268,25 +267,70 @@ static int pevb_ioctl_adapter(struct pevb_file *pevb_file, unsigned long arg)
         int word_index;
 
         if (copy_from_user(&adapter_params, argp, sizeof(adapter_params)))
-                return -EFAULT;
+		return -EFAULT;
+	
+	/* test below */
+	//	pr_info("END X=%08x Y=%08x\n",
+	//		pevb_readl(pevb, BAR_GPIO, ADAPTER_BASE + ADAPTER_REG_X),
+	//		pevb_readl(pevb, BAR_GPIO, ADAPTER_BASE + ADAPTER_REG_Y));
+
+	//	pevb_writel(pevb, BAR_GPIO, 0xDEADBEEF, ADAPTER_BASE + ADAPTER_REG_X);
+	//	pr_info("RB1 X=%08x\n", pevb_readl(pevb, BAR_GPIO, ADAPTER_BASE + ADAPTER_REG_X));
+	//	pr_info("RB2 X=%08x\n", pevb_readl(pevb, BAR_GPIO, ADAPTER_BASE + ADAPTER_REG_X));
+	//	pr_info("RB3 X=%08x\n", pevb_readl(pevb, BAR_GPIO, ADAPTER_BASE + ADAPTER_REG_X));
+		/* ---- TEMPORARY REGISTER TEST ---- */
+	//	pr_info("BAR_GPIO=%d ADAPTER_BASE=0x%x\n", BAR_GPIO, ADAPTER_BASE);
+
+	//	pevb_writel(pevb, BAR_GPIO, 0xA5A55A5A, ADAPTER_BASE + ADAPTER_REG_X);
+	//	pevb_writel(pevb, BAR_GPIO, 0x00000001, ADAPTER_BASE + ADAPTER_REG_CTRL);
+	//	{ //The section below is an echo test to see if writes to X land at all.
+	//		int i;
+	//		for (i = 0; i < 4; i++)
+	//			pr_info("ECHO X=%08x CTRL=%08x STATUS=%08x Y=%08x\n",
+	//				pevb_readl(pevb, BAR_GPIO, ADAPTER_BASE + 0x00),
+	//				pevb_readl(pevb, BAR_GPIO, ADAPTER_BASE + 0x04),
+	//				pevb_readl(pevb, BAR_GPIO, ADAPTER_BASE + 0x08),
+	//				pevb_readl(pevb, BAR_GPIO, ADAPTER_BASE + 0x0C));
+	//		msleep(1);
+	//	}
+	//	udelay(100);   /* give the 10 MHz side time to react */
+
+	//
+	//
+	//
+	//
+	//	pr_info("X      (0x00) = 0x%08x\n", pevb_readl(pevb, BAR_GPIO, ADAPTER_BASE + 0x0));
+	//	pr_info("CTRL   (0x04) = 0x%08x\n", pevb_readl(pevb, BAR_GPIO, ADAPTER_BASE + 0x4));
+	//	pr_info("STATUS (0x08) = 0x%08x\n", pevb_readl(pevb, BAR_GPIO, ADAPTER_BASE + 0x8));
+	//	pr_info("Y      (0x0C) = 0x%08x\n", pevb_readl(pevb, BAR_GPIO, ADAPTER_BASE + 0xC));
+
+	//	pevb_writel(pevb, BAR_GPIO, 0x0, ADAPTER_BASE + ADAPTER_REG_CTRL);  /* clean up */
+	//	return 0;
+        /* ---- END TEST ---- */
 
         pr_info("Starting Adapter Write Loop (97 elements)\n");
-
 
          // 1. WRITE LOOP (97 Iterations)
 
         for (word_index = 0; word_index < 97; word_index++) {
                 // 1. Write 32-bit word to 'x'
                 pevb_writel(pevb, BAR_GPIO, adapter_params.input[word_index], ADAPTER_BASE + ADAPTER_REG_X);
-		pr_info("First write done");
 
                 // 2. Assert C_code_wdata_update_done = 1
                 pevb_writel(pevb, BAR_GPIO, CTRL_WDATA_UPDATE_DONE, ADAPTER_BASE + ADAPTER_REG_CTRL);
 
                 // 3. checking for wdata_read_done == 1 (HW latched data)
-                while ((pevb_readl(pevb, BAR_GPIO, ADAPTER_BASE + ADAPTER_REG_STATUS) & STATUS_WDATA_READ_DONE) == 0) {
+		//int counter = 1000;
+                //while ((pevb_readl(pevb, BAR_GPIO, ADAPTER_BASE + ADAPTER_REG_STATUS) & STATUS_WDATA_READ_DONE) == 0) {
+		//	if (!counter--) break;
+                  //      cpu_relax();
+                //}
+		while ((pevb_readl(pevb, BAR_GPIO, ADAPTER_BASE + ADAPTER_REG_STATUS) & STATUS_WDATA_READ_DONE) == 0) {
                         cpu_relax();
                 }
+
+                pr_info("First while passed");
+//		if (!counter) return 0;
 
                 // 4. De-assert C_code_wdata_update_done = 0
                 pevb_writel(pevb, BAR_GPIO, 0x0, ADAPTER_BASE + ADAPTER_REG_CTRL);
@@ -295,6 +339,8 @@ static int pevb_ioctl_adapter(struct pevb_file *pevb_file, unsigned long arg)
                 while ((pevb_readl(pevb, BAR_GPIO, ADAPTER_BASE + ADAPTER_REG_STATUS) & STATUS_WDATA_READ_DONE) != 0) {
                         cpu_relax();
                 }
+
+                pr_info("Second while passed");
         }
 
         pr_info("Starting Adapter Read Loop (32 elements)\n");

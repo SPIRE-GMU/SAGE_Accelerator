@@ -252,6 +252,7 @@ int main(int argc, char **argv)
     pack_matrix(mat_b, &adapter.input[32]);  /* words 32 .. 63 */
     pack_matrix(mat_c, &adapter.input[64]);  /* words 64 .. 95 */
     adapter.input[96] = pack_biases(bias_1, bias_2); /* word 96 */
+/*    for (int i = 0; i < 97; i++) adapter.input[i] = 0x3F803F80u;*/
 
     /* Sanity print of the packed input */
     printf("Packed input (97 words):\n");

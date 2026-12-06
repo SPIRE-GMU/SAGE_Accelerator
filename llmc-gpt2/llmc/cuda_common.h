@@ -207,3 +207,4 @@ inline void file_to_device(void* dest, FILE* src, size_t num_bytes, size_t buffe
 }
 
 #endif // CUDA_COMMON_H
+
